@@ -1,0 +1,29 @@
+import express from "express"
+import cors from "cors"
+import dotenv from "dotenv"
+import studentsRouter from "./routes/students.js"
+import authRouter from "./routes/auth.js"
+import termsRouter from "./routes/terms.js"
+import verifyToken from "./middleware/auth.js"
+
+dotenv.config()
+
+const app  = express()
+const PORT = 3000
+
+app.use(cors({ origin: "http://localhost:5173" }))
+app.use(express.json())
+
+// Public routes
+app.get("/", (req, res) => {
+  res.json({ message: "EduTrack API is running!" })
+})
+app.use("/api/auth", authRouter)
+
+// Protected routes
+app.use("/api/students", verifyToken, studentsRouter)
+app.use("/api/terms",    verifyToken, termsRouter)
+
+app.listen(PORT, () => {
+  console.log(`Server running on http://localhost:${PORT}`)
+})
