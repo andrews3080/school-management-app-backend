@@ -14,6 +14,7 @@ const formatStudent = (s) => ({
   feesDue:  s.fees_due,
   feesPaid: s.fees_paid,
 })
+ 
 
 // Helper — check if user is admin
 const isAdmin = (req, res) => {
@@ -96,12 +97,14 @@ router.post("/", async (req, res) => {
 
 // PUT update student
 router.put("/:id", async (req, res) => {
+  if (!isAdmin(req, res)) return
   try {
     const { id } = req.params
-    const { fname, lname, cls, gender, contact, feesDue } = req.body
+    const { fname, lname, cls, gender, contact } = req.body
     const result = await pool.query(
-      "UPDATE students SET fname=$1, lname=$2, cls=$3, gender=$4, contact=$5, fees_due=$6 WHERE id=$7 RETURNING *",
-      [fname, lname, cls, gender, contact, feesDue, id]
+      // ✅ No fees_due in this query anymore
+      "UPDATE students SET fname=$1, lname=$2, cls=$3, gender=$4, contact=$5 WHERE id=$6 RETURNING *",
+      [fname, lname, cls, gender, contact, id]
     )
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "Student not found" })

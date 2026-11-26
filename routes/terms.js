@@ -11,6 +11,10 @@ const isAdmin = (req, res) => {
   return true
 }
 
+
+
+// ─── STATIC NAMED ROUTES FIRST ───────────────────────────────────────────────
+
 // GET all academic years
 router.get("/years", async (req, res) => {
   try {
@@ -62,6 +66,85 @@ router.get("/subjects", async (req, res) => {
   }
 })
 
+// GET dashboard stats for current term
+router.get("/stats", async (req, res) => {
+  try {
+    const termResult = await pool.query(
+      "SELECT * FROM terms WHERE is_current = true LIMIT 1"
+    )
+    if (termResult.rows.length === 0) {
+      return res.json({ totalCollected: 0, totalDue: 0, outstanding: 0, paymentRate: 0 })
+    }
+    const term = termResult.rows[0]
+    const result = await pool.query(
+      `SELECT SUM(amount_due) as total_due, SUM(amount_paid) as total_collected
+       FROM term_fees WHERE term_id = $1`,
+      [term.id]
+    )
+    const totalDue       = parseInt(result.rows[0].total_due)       || 0
+    const totalCollected = parseInt(result.rows[0].total_collected) || 0
+    const outstanding    = totalDue - totalCollected
+    const paymentRate    = totalDue > 0 ? Math.round((totalCollected / totalDue) * 100) : 0
+    res.json({ totalCollected, totalDue, outstanding, paymentRate, termName: term.name })
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// GET chart data for dashboard
+router.get("/chart-data", async (req, res) => {
+  try {
+    const termResult = await pool.query(
+      "SELECT * FROM terms WHERE is_current = true LIMIT 1"
+    )
+    if (termResult.rows.length === 0) return res.json([])
+    const term = termResult.rows[0]
+    const result = await pool.query(
+      `SELECT 
+        s.cls,
+        COUNT(DISTINCT s.id) as student_count,
+        SUM(tf.amount_due)   as total_due,
+        SUM(tf.amount_paid)  as total_collected
+       FROM students s
+       LEFT JOIN term_fees tf ON tf.student_id = s.id AND tf.term_id = $1
+       GROUP BY s.cls
+       ORDER BY s.cls`,
+      [term.id]
+    )
+    res.json(result.rows)
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// GET class summary for current term
+router.get("/class-summary", async (req, res) => {
+  try {
+    const termResult = await pool.query(
+      "SELECT * FROM terms WHERE is_current = true LIMIT 1"
+    )
+    if (termResult.rows.length === 0) return res.json([])
+    const term = termResult.rows[0]
+    const result = await pool.query(
+      `SELECT 
+        s.cls,
+        COUNT(DISTINCT s.id) as student_count,
+        SUM(tf.amount_due)   as total_due,
+        SUM(tf.amount_paid)  as total_collected
+       FROM students s
+       LEFT JOIN term_fees tf ON tf.student_id = s.id AND tf.term_id = $1
+       GROUP BY s.cls
+       ORDER BY s.cls`,
+      [term.id]
+    )
+    res.json(result.rows)
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// ─── DYNAMIC :termId ROUTES AFTER ────────────────────────────────────────────
+
 // GET term fees for all students in a term
 router.get("/:termId/fees", async (req, res) => {
   try {
@@ -80,50 +163,15 @@ router.get("/:termId/fees", async (req, res) => {
   }
 })
 
-// GET class summary for current term
-router.get("/class-summary", async (req, res) => {
-  try {
-    const termResult = await pool.query(
-      "SELECT * FROM terms WHERE is_current = true LIMIT 1"
-    )
-    if (termResult.rows.length === 0) {
-      return res.json([])
-    }
-
-    const term = termResult.rows[0]
-
-    const result = await pool.query(
-      `SELECT 
-        s.cls,
-        COUNT(DISTINCT s.id) as student_count,
-        SUM(tf.amount_due) as total_due,
-        SUM(tf.amount_paid) as total_collected
-       FROM students s
-       LEFT JOIN term_fees tf ON tf.student_id = s.id AND tf.term_id = $1
-       GROUP BY s.cls
-       ORDER BY s.cls`,
-      [term.id]
-    )
-
-    res.json(result.rows)
-  } catch (error) {
-    res.status(500).json({ error: error.message })
-  }
-})
-
 // POST setup term fees per class
 router.post("/:termId/fees/setup", async (req, res) => {
   if (!isAdmin(req, res)) return
   try {
     const { termId } = req.params
     const { classFees } = req.body
-    // classFees looks like: { "Class 1": 500, "Class 2": 600, ... }
-
-    // Get all students
     const students = await pool.query("SELECT id, cls FROM students")
-
     for (const student of students.rows) {
-      const amount = classFees[student.cls] || 600 // default to 600 if class not set
+      const amount = classFees[student.cls] || 600
       await pool.query(
         `INSERT INTO term_fees (student_id, term_id, amount_due, amount_paid)
          VALUES ($1, $2, $3, 0)
@@ -131,7 +179,6 @@ router.post("/:termId/fees/setup", async (req, res) => {
         [student.id, termId, amount]
       )
     }
-
     res.json({ message: "Term fees set up successfully" })
   } catch (error) {
     res.status(500).json({ error: error.message })
@@ -144,7 +191,6 @@ router.patch("/:termId/fees/:studentId", async (req, res) => {
   try {
     const { termId, studentId } = req.params
     const { amount } = req.body
-
     const existing = await pool.query(
       "SELECT * FROM term_fees WHERE term_id = $1 AND student_id = $2",
       [termId, studentId]
@@ -152,34 +198,14 @@ router.patch("/:termId/fees/:studentId", async (req, res) => {
     if (existing.rows.length === 0) {
       return res.status(404).json({ error: "Fee record not found" })
     }
-
     const fee     = existing.rows[0]
     const newPaid = Math.min(fee.amount_due, fee.amount_paid + parseFloat(amount))
-
-    const result = await pool.query(
+    const result  = await pool.query(
       `UPDATE term_fees SET amount_paid = $1
        WHERE term_id = $2 AND student_id = $3 RETURNING *`,
       [newPaid, termId, studentId]
     )
     res.json(result.rows[0])
-  } catch (error) {
-    res.status(500).json({ error: error.message })
-  }
-})
-
-// GET assessments for a student in a term
-router.get("/:termId/assessments/:studentId", async (req, res) => {
-  try {
-    const { termId, studentId } = req.params
-    const result = await pool.query(
-      `SELECT a.*, s.name as subject_name
-       FROM assessments a
-       JOIN subjects s ON a.subject_id = s.id
-       WHERE a.term_id = $1 AND a.student_id = $2
-       ORDER BY s.name`,
-      [termId, studentId]
-    )
-    res.json(result.rows)
   } catch (error) {
     res.status(500).json({ error: error.message })
   }
@@ -204,31 +230,19 @@ router.get("/:termId/assessments", async (req, res) => {
   }
 })
 
-// GET dashboard stats from term_fees for current term
-router.get("/stats", async (req, res) => {
+// GET assessments for a student in a term
+router.get("/:termId/assessments/:studentId", async (req, res) => {
   try {
-    const termResult = await pool.query(
-      "SELECT * FROM terms WHERE is_current = true LIMIT 1"
-    )
-    if (termResult.rows.length === 0) {
-      return res.json({ totalCollected: 0, totalDue: 0, outstanding: 0, paymentRate: 0 })
-    }
-
-    const term = termResult.rows[0]
+    const { termId, studentId } = req.params
     const result = await pool.query(
-      `SELECT 
-        SUM(amount_due)  as total_due,
-        SUM(amount_paid) as total_collected
-       FROM term_fees WHERE term_id = $1`,
-      [term.id]
+      `SELECT a.*, s.name as subject_name
+       FROM assessments a
+       JOIN subjects s ON a.subject_id = s.id
+       WHERE a.term_id = $1 AND a.student_id = $2
+       ORDER BY s.name`,
+      [termId, studentId]
     )
-
-    const totalDue       = parseInt(result.rows[0].total_due)       || 0
-    const totalCollected = parseInt(result.rows[0].total_collected) || 0
-    const outstanding    = totalDue - totalCollected
-    const paymentRate    = totalDue > 0 ? Math.round((totalCollected / totalDue) * 100) : 0
-
-    res.json({ totalCollected, totalDue, outstanding, paymentRate, termName: term.name })
+    res.json(result.rows)
   } catch (error) {
     res.status(500).json({ error: error.message })
   }
@@ -238,16 +252,13 @@ router.get("/stats", async (req, res) => {
 router.post("/:termId/assessments", async (req, res) => {
   if (!isAdmin(req, res)) return
   try {
-    const { termId }                        = req.params
+    const { termId } = req.params
     const { studentId, subjectId, score, remarks } = req.body
-
-    // Calculate grade
     const grade =
       score >= 80 ? "A" :
       score >= 70 ? "B" :
       score >= 60 ? "C" :
       score >= 50 ? "D" : "F"
-
     const result = await pool.query(
       `INSERT INTO assessments (student_id, term_id, subject_id, score, grade, remarks)
        VALUES ($1, $2, $3, $4, $5, $6)
