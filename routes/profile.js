@@ -1,10 +1,12 @@
 import express from "express"
 import bcrypt from "bcrypt"
 import pool from "../db.js"
+import { getAssignments } from "../helpers/access.js"
 
 const router = express.Router()
 
-// GET current user profile
+// GET current user profile (+ what they teach, so the app can show the
+// right classes and subjects — always fresh, even if the admin changed them)
 router.get("/", async (req, res) => {
   try {
     const result = await pool.query(
@@ -14,7 +16,8 @@ router.get("/", async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "User not found" })
     }
-    res.json(result.rows[0])
+    const assignments = await getAssignments(req.user.id)
+    res.json({ ...result.rows[0], assignments })
   } catch (error) {
     res.status(500).json({ error: error.message })
   }

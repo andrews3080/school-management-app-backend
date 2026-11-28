@@ -13,7 +13,8 @@ dotenv.config()
 const app  = express()
 const PORT = 3000
 
-app.use(cors({ origin: "http://localhost:5173" }))
+// Vite uses 5173 by default, but moves to 5174+ if that port is busy
+app.use(cors({ origin: ["http://localhost:5173", "http://localhost:5174"] }))
 app.use(express.json())
 
 // Public routes

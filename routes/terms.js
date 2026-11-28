@@ -1,27 +1,74 @@
 import express from "express"
 import pool from "../db.js"
+import { requireAdmin as isAdmin, isAdminUser, teaches } from "../helpers/access.js"
 
 const router = express.Router()
 
-const isAdmin = (req, res) => {
-  if (req.user.role !== "admin") {
-    res.status(403).json({ error: "Access denied. Admins only." })
-    return false
-  }
-  return true
-}
-
+// Rules (see helpers/access.js):
+//   • Everything about FEES is admin-only — teachers get no fee information.
+//   • Teachers see/enter ASSESSMENTS only for the subjects they teach,
+//     in the classes they teach them.
 
 
 // ─── STATIC NAMED ROUTES FIRST ───────────────────────────────────────────────
 
-// GET all academic years
+// GET all academic years (newest first)
 router.get("/years", async (req, res) => {
   try {
-    const result = await pool.query("SELECT * FROM academic_years ORDER BY id")
+    const result = await pool.query("SELECT * FROM academic_years ORDER BY year DESC")
     res.json(result.rows)
   } catch (error) {
     res.status(500).json({ error: error.message })
+  }
+})
+
+// POST create a new academic year + its 3 terms (admin only)
+// Body: { year: "2025/2026", terms: [{ start_date, end_date }, x3]  ← dates optional }
+router.post("/years", async (req, res) => {
+  if (!isAdmin(req, res)) return
+
+  const { year, terms = [] } = req.body
+
+  // Year must look like "2025/2026" and the second year must follow the first
+  const match = /^(\d{4})\/(\d{4})$/.exec(year || "")
+  if (!match || Number(match[2]) !== Number(match[1]) + 1) {
+    return res.status(400).json({ error: 'Year must look like "2025/2026"' })
+  }
+
+  // A "client" lets us run several queries as ONE transaction:
+  // either the year AND all 3 terms are saved, or nothing is.
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+
+    const yearResult = await client.query(
+      "INSERT INTO academic_years (year, is_current) VALUES ($1, false) RETURNING *",
+      [year]
+    )
+    const newYear = yearResult.rows[0]
+
+    const createdTerms = []
+    for (let n = 1; n <= 3; n++) {
+      const dates = terms[n - 1] || {}
+      const termResult = await client.query(
+        `INSERT INTO terms (academic_year_id, term_number, name, start_date, end_date, is_current)
+         VALUES ($1, $2, $3, $4, $5, false) RETURNING *`,
+        [newYear.id, n, `Term ${n}`, dates.start_date || null, dates.end_date || null]
+      )
+      createdTerms.push(termResult.rows[0])
+    }
+
+    await client.query("COMMIT")
+    res.status(201).json({ ...newYear, terms: createdTerms })
+  } catch (error) {
+    await client.query("ROLLBACK")
+    // 23505 = Postgres "unique value already exists" error
+    if (error.code === "23505") {
+      return res.status(400).json({ error: `${year} already exists` })
+    }
+    res.status(500).json({ error: error.message })
+  } finally {
+    client.release()   // always give the connection back to the pool
   }
 })
 
@@ -56,18 +103,116 @@ router.get("/current", async (req, res) => {
   }
 })
 
-// GET all subjects
+// GET all subjects, with how many teachers teach each one and how many
+// scores have been recorded for it (used by the admin Subjects page)
 router.get("/subjects", async (req, res) => {
   try {
-    const result = await pool.query("SELECT * FROM subjects ORDER BY name")
+    const result = await pool.query(
+      `SELECT s.*,
+              (SELECT COUNT(DISTINCT ta.user_id) FROM teacher_assignments ta WHERE ta.subject_id = s.id)::int AS teacher_count,
+              (SELECT COUNT(*) FROM assessments a WHERE a.subject_id = s.id)::int AS score_count
+       FROM subjects s
+       ORDER BY s.name`
+    )
     res.json(result.rows)
   } catch (error) {
     res.status(500).json({ error: error.message })
   }
 })
 
+// Check a subject name from the request: trimmed, 2–100 characters.
+// Returns the clean name, or null (after sending a 400) if it's not valid.
+const cleanSubjectName = (req, res) => {
+  const name = String(req.body.name || "").trim().replace(/\s+/g, " ")
+  if (name.length < 2 || name.length > 100) {
+    res.status(400).json({ error: "Subject name must be 2–100 characters" })
+    return null
+  }
+  return name
+}
+
+// Is there already a subject with this name? (ignores upper/lower case,
+// so "maths" and "Maths" count as the same). exceptId = the one being renamed.
+const subjectNameTaken = async (name, exceptId = 0) => {
+  const r = await pool.query(
+    "SELECT 1 FROM subjects WHERE LOWER(name) = LOWER($1) AND id <> $2",
+    [name, exceptId]
+  )
+  return r.rows.length > 0
+}
+
+// POST add a subject (admin only)   Body: { name: "Ghanaian Language" }
+router.post("/subjects", async (req, res) => {
+  if (!isAdmin(req, res)) return
+  try {
+    const name = cleanSubjectName(req, res)
+    if (!name) return
+    if (await subjectNameTaken(name)) {
+      return res.status(400).json({ error: `"${name}" already exists` })
+    }
+    const result = await pool.query(
+      "INSERT INTO subjects (name) VALUES ($1) RETURNING *", [name]
+    )
+    res.status(201).json({ ...result.rows[0], teacher_count: 0, score_count: 0 })
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// PUT rename a subject (admin only) — existing scores keep pointing to it
+router.put("/subjects/:id", async (req, res) => {
+  if (!isAdmin(req, res)) return
+  try {
+    const { id } = req.params
+    const name = cleanSubjectName(req, res)
+    if (!name) return
+    if (await subjectNameTaken(name, id)) {
+      return res.status(400).json({ error: `"${name}" already exists` })
+    }
+    const result = await pool.query(
+      "UPDATE subjects SET name = $1 WHERE id = $2 RETURNING *", [name, id]
+    )
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: "Subject not found" })
+    }
+    res.json(result.rows[0])
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// DELETE a subject (admin only)
+// Refused if any scores use it — deleting would lose students' results.
+// Teacher assignments for it are removed automatically (ON DELETE CASCADE).
+router.delete("/subjects/:id", async (req, res) => {
+  if (!isAdmin(req, res)) return
+  try {
+    const { id } = req.params
+    const scores = await pool.query(
+      "SELECT COUNT(*)::int AS n FROM assessments WHERE subject_id = $1", [id]
+    )
+    if (scores.rows[0].n > 0) {
+      return res.status(400).json({
+        error: `This subject has ${scores.rows[0].n} score(s) recorded, so it can't be deleted. You can rename it instead.`,
+      })
+    }
+    const result = await pool.query("DELETE FROM subjects WHERE id = $1 RETURNING id", [id])
+    if (result.rows.length === 0) {
+      return res.status(404).json({ error: "Subject not found" })
+    }
+    res.json({ message: "Subject deleted" })
+  } catch (error) {
+    // 23503 = a score was added at the same moment; the database protects it
+    if (error.code === "23503") {
+      return res.status(400).json({ error: "This subject has scores recorded, so it can't be deleted." })
+    }
+    res.status(500).json({ error: error.message })
+  }
+})
+
 // GET dashboard stats for current term
 router.get("/stats", async (req, res) => {
+  if (!isAdmin(req, res)) return   // fee totals: admin only
   try {
     const termResult = await pool.query(
       "SELECT * FROM terms WHERE is_current = true LIMIT 1"
@@ -93,6 +238,7 @@ router.get("/stats", async (req, res) => {
 
 // GET chart data for dashboard
 router.get("/chart-data", async (req, res) => {
+  if (!isAdmin(req, res)) return   // fee chart: admin only
   try {
     const termResult = await pool.query(
       "SELECT * FROM terms WHERE is_current = true LIMIT 1"
@@ -119,6 +265,7 @@ router.get("/chart-data", async (req, res) => {
 
 // GET class summary for current term
 router.get("/class-summary", async (req, res) => {
+  if (!isAdmin(req, res)) return   // fees per class: admin only
   try {
     const termResult = await pool.query(
       "SELECT * FROM terms WHERE is_current = true LIMIT 1"
@@ -145,8 +292,40 @@ router.get("/class-summary", async (req, res) => {
 
 // ─── DYNAMIC :termId ROUTES AFTER ────────────────────────────────────────────
 
+// PUT make this term the current one (admin only)
+// Only ONE term (and its year) can be current at a time, so we switch
+// everything off first, then switch this one on — all in one transaction.
+router.put("/:termId/set-current", async (req, res) => {
+  if (!isAdmin(req, res)) return
+
+  const client = await pool.connect()
+  try {
+    const { termId } = req.params
+    await client.query("BEGIN")
+
+    const termResult = await client.query("SELECT * FROM terms WHERE id = $1", [termId])
+    if (termResult.rows.length === 0) {
+      await client.query("ROLLBACK")
+      return res.status(404).json({ error: "Term not found" })
+    }
+    const term = termResult.rows[0]
+
+    await client.query("UPDATE terms SET is_current = (id = $1)", [termId])
+    await client.query("UPDATE academic_years SET is_current = (id = $1)", [term.academic_year_id])
+
+    await client.query("COMMIT")
+    res.json({ ...term, is_current: true })
+  } catch (error) {
+    await client.query("ROLLBACK")
+    res.status(500).json({ error: error.message })
+  } finally {
+    client.release()
+  }
+})
+
 // GET term fees for all students in a term
 router.get("/:termId/fees", async (req, res) => {
+  if (!isAdmin(req, res)) return   // fee records: admin only
   try {
     const { termId } = req.params
     const result = await pool.query(
@@ -212,48 +391,83 @@ router.patch("/:termId/fees/:studentId", async (req, res) => {
 })
 
 // GET all assessments for a term
+//   admin   → all of them
+//   teacher → only the subjects they teach, in the classes they teach them
+//             (the JOIN on teacher_assignments does the filtering)
 router.get("/:termId/assessments", async (req, res) => {
   try {
     const { termId } = req.params
-    const result = await pool.query(
-      `SELECT a.*, s.fname, s.lname, s.cls, sub.name as subject_name
+    const base = `SELECT a.*, s.fname, s.lname, s.cls, sub.name as subject_name
        FROM assessments a
        JOIN students s ON a.student_id = s.id
-       JOIN subjects sub ON a.subject_id = sub.id
-       WHERE a.term_id = $1
-       ORDER BY s.cls, s.fname, sub.name`,
-      [termId]
-    )
+       JOIN subjects sub ON a.subject_id = sub.id`
+    const order = "ORDER BY s.cls, s.fname, sub.name"
+
+    const result = isAdminUser(req)
+      ? await pool.query(`${base} WHERE a.term_id = $1 ${order}`, [termId])
+      : await pool.query(
+          `${base}
+           JOIN teacher_assignments ta
+             ON ta.user_id = $2 AND ta.cls = s.cls AND ta.subject_id = a.subject_id
+           WHERE a.term_id = $1 ${order}`,
+          [termId, req.user.id]
+        )
     res.json(result.rows)
   } catch (error) {
     res.status(500).json({ error: error.message })
   }
 })
 
-// GET assessments for a student in a term
+// GET assessments for one student in a term (teachers: only their subjects)
 router.get("/:termId/assessments/:studentId", async (req, res) => {
   try {
     const { termId, studentId } = req.params
-    const result = await pool.query(
-      `SELECT a.*, s.name as subject_name
+    const base = `SELECT a.*, sub.name as subject_name
        FROM assessments a
-       JOIN subjects s ON a.subject_id = s.id
-       WHERE a.term_id = $1 AND a.student_id = $2
-       ORDER BY s.name`,
-      [termId, studentId]
-    )
+       JOIN subjects sub ON a.subject_id = sub.id
+       JOIN students s ON s.id = a.student_id`
+
+    const result = isAdminUser(req)
+      ? await pool.query(`${base} WHERE a.term_id = $1 AND a.student_id = $2 ORDER BY sub.name`, [termId, studentId])
+      : await pool.query(
+          `${base}
+           JOIN teacher_assignments ta
+             ON ta.user_id = $3 AND ta.cls = s.cls AND ta.subject_id = a.subject_id
+           WHERE a.term_id = $1 AND a.student_id = $2 ORDER BY sub.name`,
+          [termId, studentId, req.user.id]
+        )
     res.json(result.rows)
   } catch (error) {
     res.status(500).json({ error: error.message })
   }
 })
 
-// POST or UPDATE assessment score
+// POST or UPDATE an assessment score
+//   admin   → any student, any subject
+//   teacher → only a subject they teach, for a student in that class
 router.post("/:termId/assessments", async (req, res) => {
-  if (!isAdmin(req, res)) return
   try {
     const { termId } = req.params
-    const { studentId, subjectId, score, remarks } = req.body
+    const { studentId, subjectId, remarks } = req.body
+    const score = Number(req.body.score)
+
+    // Check the input
+    if (!studentId || !subjectId || Number.isNaN(score) || score < 0 || score > 100) {
+      return res.status(400).json({ error: "Student, subject and a score from 0 to 100 are required" })
+    }
+
+    // Teachers: make sure they teach this subject in this student's class
+    if (!isAdminUser(req)) {
+      const student = await pool.query("SELECT cls FROM students WHERE id = $1", [studentId])
+      if (student.rows.length === 0) {
+        return res.status(404).json({ error: "Student not found" })
+      }
+      const allowed = await teaches(req.user.id, student.rows[0].cls, subjectId)
+      if (!allowed) {
+        return res.status(403).json({ error: "You don't teach this subject in this student's class" })
+      }
+    }
+
     const grade =
       score >= 80 ? "A" :
       score >= 70 ? "B" :
