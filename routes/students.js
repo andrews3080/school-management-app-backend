@@ -23,11 +23,18 @@ router.get("/", async (req, res) => {
   try {
     let result
     if (isAdminUser(req)) {
-      result = await pool.query("SELECT * FROM students ORDER BY cls, fname")
+      result = await pool.query(
+        `SELECT s.* FROM students s
+         LEFT JOIN classes c ON c.name = s.cls
+         ORDER BY c.sort_order, s.fname`   // classes in the admin's order (KG before Class 1)
+      )
     } else {
       const classes = await getTeacherClasses(req.user.id)
       result = await pool.query(
-        "SELECT * FROM students WHERE cls = ANY($1) ORDER BY cls, fname",
+        `SELECT s.* FROM students s
+         LEFT JOIN classes c ON c.name = s.cls
+         WHERE s.cls = ANY($1)
+         ORDER BY c.sort_order, s.fname`,
         [classes]
       )
     }
@@ -99,6 +106,9 @@ router.post("/", async (req, res) => {
 
     res.status(201).json(formatStudent(student))
   } catch (error) {
+    if (error.code === "23503") {   // class not in the classes table
+      return res.status(400).json({ error: "That class doesn't exist. Add it on the Classes page first." })
+    }
     res.status(500).json({ error: error.message })
   }
 })
@@ -109,6 +119,9 @@ router.put("/:id", async (req, res) => {
   try {
     const { id } = req.params
     const { fname, lname, cls, gender, contact } = req.body
+    if (!fname || !lname || !cls) {
+      return res.status(400).json({ error: "First name, last name and class are required" })
+    }
     const result = await pool.query(
       "UPDATE students SET fname=$1, lname=$2, cls=$3, gender=$4, contact=$5 WHERE id=$6 RETURNING *",
       [fname, lname, cls, gender, contact, id]
@@ -118,6 +131,9 @@ router.put("/:id", async (req, res) => {
     }
     res.json(formatStudent(result.rows[0]))
   } catch (error) {
+    if (error.code === "23503") {   // class not in the classes table
+      return res.status(400).json({ error: "That class doesn't exist. Add it on the Classes page first." })
+    }
     res.status(500).json({ error: error.message })
   }
 })

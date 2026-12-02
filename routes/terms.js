@@ -253,8 +253,9 @@ router.get("/chart-data", async (req, res) => {
         SUM(tf.amount_paid)  as total_collected
        FROM students s
        LEFT JOIN term_fees tf ON tf.student_id = s.id AND tf.term_id = $1
+       LEFT JOIN classes c    ON c.name = s.cls
        GROUP BY s.cls
-       ORDER BY s.cls`,
+       ORDER BY MIN(c.sort_order), s.cls`,
       [term.id]
     )
     res.json(result.rows)
@@ -280,8 +281,9 @@ router.get("/class-summary", async (req, res) => {
         SUM(tf.amount_paid)  as total_collected
        FROM students s
        LEFT JOIN term_fees tf ON tf.student_id = s.id AND tf.term_id = $1
+       LEFT JOIN classes c    ON c.name = s.cls
        GROUP BY s.cls
-       ORDER BY s.cls`,
+       ORDER BY MIN(c.sort_order), s.cls`,
       [term.id]
     )
     res.json(result.rows)
@@ -332,8 +334,9 @@ router.get("/:termId/fees", async (req, res) => {
       `SELECT tf.*, s.fname, s.lname, s.cls
        FROM term_fees tf
        JOIN students s ON tf.student_id = s.id
+       LEFT JOIN classes c ON c.name = s.cls
        WHERE tf.term_id = $1
-       ORDER BY s.cls, s.fname`,
+       ORDER BY c.sort_order, s.fname`,
       [termId]
     )
     res.json(result.rows)
@@ -347,10 +350,12 @@ router.post("/:termId/fees/setup", async (req, res) => {
   if (!isAdmin(req, res)) return
   try {
     const { termId } = req.params
-    const { classFees } = req.body
+    const { classFees = {} } = req.body
     const students = await pool.query("SELECT id, cls FROM students")
     for (const student of students.rows) {
-      const amount = classFees[student.cls] || 600
+      // A fee of 0 is allowed (e.g. free KG); only a missing/invalid fee falls back to GH₵600
+      const fee = Number(classFees[student.cls])
+      const amount = Number.isFinite(fee) && fee >= 0 ? fee : 600
       await pool.query(
         `INSERT INTO term_fees (student_id, term_id, amount_due, amount_paid)
          VALUES ($1, $2, $3, 0)
@@ -400,8 +405,9 @@ router.get("/:termId/assessments", async (req, res) => {
     const base = `SELECT a.*, s.fname, s.lname, s.cls, sub.name as subject_name
        FROM assessments a
        JOIN students s ON a.student_id = s.id
-       JOIN subjects sub ON a.subject_id = sub.id`
-    const order = "ORDER BY s.cls, s.fname, sub.name"
+       JOIN subjects sub ON a.subject_id = sub.id
+       LEFT JOIN classes c ON c.name = s.cls`
+    const order = "ORDER BY c.sort_order, s.fname, sub.name"
 
     const result = isAdminUser(req)
       ? await pool.query(`${base} WHERE a.term_id = $1 ${order}`, [termId])

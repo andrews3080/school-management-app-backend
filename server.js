@@ -7,6 +7,7 @@ import termsRouter from "./routes/terms.js"
 import verifyToken from "./middleware/auth.js"
 import usersRouter from "./routes/users.js"
 import profileRouter from "./routes/profile.js"
+import classesRouter from "./routes/classes.js"
 
 dotenv.config()
 
@@ -28,6 +29,7 @@ app.use("/api/students", verifyToken, studentsRouter)
 app.use("/api/terms",    verifyToken, termsRouter)
 app.use("/api/users", verifyToken, usersRouter)
 app.use("/api/profile", verifyToken, profileRouter)
+app.use("/api/classes", verifyToken, classesRouter)
 
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`)

@@ -29,8 +29,9 @@ export const getAssignments = async (userId) => {
     `SELECT ta.cls, ta.subject_id, s.name AS subject_name
      FROM teacher_assignments ta
      JOIN subjects s ON s.id = ta.subject_id
+     LEFT JOIN classes c ON c.name = ta.cls
      WHERE ta.user_id = $1
-     ORDER BY ta.cls, s.name`,
+     ORDER BY c.sort_order, s.name`,   // classes in the admin's order
     [userId]
   )
   return result.rows
@@ -39,7 +40,11 @@ export const getAssignments = async (userId) => {
 // Just the class names a teacher teaches in, e.g. ["Class 3", "Class 4"]
 export const getTeacherClasses = async (userId) => {
   const result = await pool.query(
-    "SELECT DISTINCT cls FROM teacher_assignments WHERE user_id = $1 ORDER BY cls",
+    `SELECT ta.cls FROM teacher_assignments ta
+     LEFT JOIN classes c ON c.name = ta.cls
+     WHERE ta.user_id = $1
+     GROUP BY ta.cls, c.sort_order
+     ORDER BY c.sort_order`,
     [userId]
   )
   return result.rows.map(r => r.cls)

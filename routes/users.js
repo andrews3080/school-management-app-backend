@@ -20,13 +20,14 @@ router.get("/", async (req, res) => {
               COALESCE(
                 json_agg(
                   json_build_object('cls', ta.cls, 'subject_id', ta.subject_id, 'subject_name', s.name)
-                  ORDER BY ta.cls, s.name
+                  ORDER BY c.sort_order, s.name
                 ) FILTER (WHERE ta.user_id IS NOT NULL),
                 '[]'
               ) AS assignments
        FROM users u
        LEFT JOIN teacher_assignments ta ON ta.user_id = u.id
        LEFT JOIN subjects s ON s.id = ta.subject_id
+       LEFT JOIN classes c  ON c.name = ta.cls
        GROUP BY u.id
        ORDER BY u.id`
     )
@@ -72,6 +73,9 @@ router.put("/:id/assignments", async (req, res) => {
     res.json({ message: "Assignments saved", count: assignments.length })
   } catch (error) {
     await client.query("ROLLBACK")
+    if (error.code === "23503") {   // class or subject was deleted meanwhile
+      return res.status(400).json({ error: "One of those classes or subjects no longer exists. Refresh and try again." })
+    }
     res.status(500).json({ error: error.message })
   } finally {
     client.release()

@@ -62,6 +62,11 @@ router.post("/login", async (req, res) => {
   try {
     const { email, password } = req.body
 
+    // Without this, a missing password makes bcrypt throw → 500 error
+    if (!email || !password) {
+      return res.status(400).json({ error: "Email and password are required" })
+    }
+
     // Find user by email
     const result = await pool.query(
       "SELECT * FROM users WHERE email = $1", [email]
