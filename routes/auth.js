@@ -4,6 +4,7 @@ import jwt from "jsonwebtoken"
 import pool from "../db.js"
 import dotenv from "dotenv"
 import verifyToken from "../middleware/auth.js"
+import { checkLocked, recordFailure, clearFailures } from "../helpers/loginLimiter.js"
 
 dotenv.config()
 
@@ -67,21 +68,32 @@ router.post("/login", async (req, res) => {
       return res.status(400).json({ error: "Email and password are required" })
     }
 
+    // Too many wrong tries recently? (see helpers/loginLimiter.js)
+    const locked = checkLocked(req, email)
+    if (locked) {
+      return res.status(429).json({ error: locked })
+    }
+
     // Find user by email
     const result = await pool.query(
       "SELECT * FROM users WHERE email = $1", [email]
     )
-    if (result.rows.length === 0) {
-      return res.status(401).json({ error: "Invalid email or password" })
-    }
-
     const user = result.rows[0]
 
-    // Check password
-    const validPassword = await bcrypt.compare(password, user.password_hash)
+    // Check password (same message whether the email or the password is
+    // wrong, so nobody can find out which emails have accounts)
+    const validPassword = user && await bcrypt.compare(password, user.password_hash)
     if (!validPassword) {
-      return res.status(401).json({ error: "Invalid email or password" })
+      const left = recordFailure(req, email)
+      return res.status(401).json({
+        error: left > 0 && left <= 2
+          ? `Invalid email or password. ${left} attempt${left === 1 ? "" : "s"} left before a 15-minute lock.`
+          : left <= 0
+            ? "Too many failed attempts. Please try again in 15 minutes."
+            : "Invalid email or password",
+      })
     }
+    clearFailures(req, email)
 
     // Create JWT token (valid for 1 day)
     const token = jwt.sign(

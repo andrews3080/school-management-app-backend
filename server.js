@@ -8,6 +8,8 @@ import verifyToken from "./middleware/auth.js"
 import usersRouter from "./routes/users.js"
 import profileRouter from "./routes/profile.js"
 import classesRouter from "./routes/classes.js"
+import paymentsRouter from "./routes/payments.js"
+import attendanceRouter from "./routes/attendance.js"
 
 dotenv.config()
 
@@ -30,6 +32,8 @@ app.use("/api/terms",    verifyToken, termsRouter)
 app.use("/api/users", verifyToken, usersRouter)
 app.use("/api/profile", verifyToken, profileRouter)
 app.use("/api/classes", verifyToken, classesRouter)
+app.use("/api/payments", verifyToken, paymentsRouter)   // fee payments + receipts (admin only)
+app.use("/api/attendance", verifyToken, attendanceRouter) // daily register (admins + their teachers)
 
 app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`)

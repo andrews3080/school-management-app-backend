@@ -16,7 +16,7 @@ router.get("/", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT c.*,
-              (SELECT COUNT(*) FROM students s WHERE s.cls = c.name)::int AS student_count,
+              (SELECT COUNT(*) FROM students s WHERE s.cls = c.name AND s.status = 'active')::int AS student_count,
               (SELECT COUNT(DISTINCT ta.user_id) FROM teacher_assignments ta WHERE ta.cls = c.name)::int AS teacher_count
        FROM classes c
        ORDER BY c.sort_order, c.name`
@@ -186,6 +186,36 @@ router.put("/order", async (req, res) => {
   }
 })
 
+// PUT put EVERY class back in school order (admin only)
+//   Crèche → Nursery → KG → Class → JHS → SHS, then by number.
+//   Classes with other names ("Special Needs") go last, in their current order.
+// (Must also come BEFORE "/:id".)
+router.put("/order/auto", async (req, res) => {
+  if (!requireAdmin(req, res)) return
+  try {
+    const all = (await pool.query("SELECT id, name FROM classes ORDER BY sort_order, name")).rows
+
+    // [level, number] for recognised names; unrecognised → level 99 (last).
+    // Array.sort keeps equal items in their current order, so unrecognised
+    // classes stay in the order the admin had them.
+    const key = (c) => classRank(c.name) || [99, 0]
+    const sorted = [...all].sort((a, b) => {
+      const ka = key(a), kb = key(b)
+      return ka[0] - kb[0] || (ka[0] === 99 ? 0 : ka[1] - kb[1])
+    })
+
+    await pool.query(
+      `UPDATE classes c SET sort_order = o.pos * 10
+       FROM unnest($1::int[]) WITH ORDINALITY AS o(id, pos)
+       WHERE c.id = o.id`,
+      [sorted.map(c => c.id)]
+    )
+    res.json({ message: "Classes sorted by school level", order: sorted.map(c => c.name) })
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
 // PUT rename a class (admin only)
 // Students and teacher assignments follow automatically (ON UPDATE CASCADE).
 router.put("/:id", async (req, res) => {
@@ -223,7 +253,7 @@ router.delete("/:id", async (req, res) => {
     )
     if (students.rows[0].n > 0) {
       return res.status(400).json({
-        error: `This class has ${students.rows[0].n} student(s), so it can't be deleted. Move them to another class first.`,
+        error: `This class has ${students.rows[0].n} student(s) (withdrawn students count too, since their records are kept), so it can't be deleted. Move them to another class first.`,
       })
     }
     const result = await pool.query("DELETE FROM classes WHERE id = $1 RETURNING id", [id])

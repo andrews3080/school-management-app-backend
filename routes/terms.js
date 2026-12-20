@@ -1,6 +1,7 @@
 import express from "express"
 import pool from "../db.js"
 import { requireAdmin as isAdmin, isAdminUser, teaches } from "../helpers/access.js"
+import { CLASS_MAX, EXAM_MAX, gradeFor } from "../helpers/grading.js"
 
 const router = express.Router()
 
@@ -248,12 +249,13 @@ router.get("/chart-data", async (req, res) => {
     const result = await pool.query(
       `SELECT 
         s.cls,
-        COUNT(DISTINCT s.id) as student_count,
+        COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'active') as student_count,
         SUM(tf.amount_due)   as total_due,
         SUM(tf.amount_paid)  as total_collected
        FROM students s
        LEFT JOIN term_fees tf ON tf.student_id = s.id AND tf.term_id = $1
        LEFT JOIN classes c    ON c.name = s.cls
+       WHERE s.status = 'active' OR tf.id IS NOT NULL   -- withdrawn students only if they had fees this term
        GROUP BY s.cls
        ORDER BY MIN(c.sort_order), s.cls`,
       [term.id]
@@ -276,12 +278,13 @@ router.get("/class-summary", async (req, res) => {
     const result = await pool.query(
       `SELECT 
         s.cls,
-        COUNT(DISTINCT s.id) as student_count,
+        COUNT(DISTINCT s.id) FILTER (WHERE s.status = 'active') as student_count,
         SUM(tf.amount_due)   as total_due,
         SUM(tf.amount_paid)  as total_collected
        FROM students s
        LEFT JOIN term_fees tf ON tf.student_id = s.id AND tf.term_id = $1
        LEFT JOIN classes c    ON c.name = s.cls
+       WHERE s.status = 'active' OR tf.id IS NOT NULL   -- withdrawn students only if they had fees this term
        GROUP BY s.cls
        ORDER BY MIN(c.sort_order), s.cls`,
       [term.id]
@@ -331,7 +334,7 @@ router.get("/:termId/fees", async (req, res) => {
   try {
     const { termId } = req.params
     const result = await pool.query(
-      `SELECT tf.*, s.fname, s.lname, s.cls
+      `SELECT tf.*, s.fname, s.lname, s.cls, s.status
        FROM term_fees tf
        JOIN students s ON tf.student_id = s.id
        LEFT JOIN classes c ON c.name = s.cls
@@ -351,7 +354,8 @@ router.post("/:termId/fees/setup", async (req, res) => {
   try {
     const { termId } = req.params
     const { classFees = {} } = req.body
-    const students = await pool.query("SELECT id, cls FROM students")
+    // Only students still at the school (withdrawn students get no new fees)
+    const students = await pool.query("SELECT id, cls FROM students WHERE status = 'active'")
     for (const student of students.rows) {
       // A fee of 0 is allowed (e.g. free KG); only a missing/invalid fee falls back to GH₵600
       const fee = Number(classFees[student.cls])
@@ -369,31 +373,8 @@ router.post("/:termId/fees/setup", async (req, res) => {
   }
 })
 
-// PATCH record term fee payment
-router.patch("/:termId/fees/:studentId", async (req, res) => {
-  if (!isAdmin(req, res)) return
-  try {
-    const { termId, studentId } = req.params
-    const { amount } = req.body
-    const existing = await pool.query(
-      "SELECT * FROM term_fees WHERE term_id = $1 AND student_id = $2",
-      [termId, studentId]
-    )
-    if (existing.rows.length === 0) {
-      return res.status(404).json({ error: "Fee record not found" })
-    }
-    const fee     = existing.rows[0]
-    const newPaid = Math.min(fee.amount_due, fee.amount_paid + parseFloat(amount))
-    const result  = await pool.query(
-      `UPDATE term_fees SET amount_paid = $1
-       WHERE term_id = $2 AND student_id = $3 RETURNING *`,
-      [newPaid, termId, studentId]
-    )
-    res.json(result.rows[0])
-  } catch (error) {
-    res.status(500).json({ error: error.message })
-  }
-})
+// (Recording payments moved to routes/payments.js — POST /api/payments —
+//  so every payment gets its own record and receipt number.)
 
 // GET all assessments for a term
 //   admin   → all of them
@@ -455,12 +436,24 @@ router.post("/:termId/assessments", async (req, res) => {
   try {
     const { termId } = req.params
     const { studentId, subjectId, remarks } = req.body
-    const score = Number(req.body.score)
 
-    // Check the input
-    if (!studentId || !subjectId || Number.isNaN(score) || score < 0 || score > 100) {
-      return res.status(400).json({ error: "Student, subject and a score from 0 to 100 are required" })
+    // Class score (out of CLASS_MAX) + exam score (out of EXAM_MAX) = total out of 100
+    // (set in helpers/grading.js — 30 + 70 by default)
+    const classScore = Number(req.body.classScore)
+    const examScore  = Number(req.body.examScore)
+    const inRange = (v, max) => req.body[v] !== "" && req.body[v] != null &&
+      Number.isFinite(Number(req.body[v])) && Number(req.body[v]) >= 0 && Number(req.body[v]) <= max
+
+    if (!studentId || !subjectId) {
+      return res.status(400).json({ error: "Student and subject are required" })
     }
+    if (!inRange("classScore", CLASS_MAX)) {
+      return res.status(400).json({ error: `Class score must be from 0 to ${CLASS_MAX}` })
+    }
+    if (!inRange("examScore", EXAM_MAX)) {
+      return res.status(400).json({ error: `Exam score must be from 0 to ${EXAM_MAX}` })
+    }
+    const score = Math.round((classScore + examScore) * 100) / 100   // total, 2 decimals
 
     // Teachers: make sure they teach this subject in this student's class
     if (!isAdminUser(req)) {
@@ -474,18 +467,14 @@ router.post("/:termId/assessments", async (req, res) => {
       }
     }
 
-    const grade =
-      score >= 80 ? "A" :
-      score >= 70 ? "B" :
-      score >= 60 ? "C" :
-      score >= 50 ? "D" : "F"
+    const grade = gradeFor(score)
     const result = await pool.query(
-      `INSERT INTO assessments (student_id, term_id, subject_id, score, grade, remarks)
-       VALUES ($1, $2, $3, $4, $5, $6)
+      `INSERT INTO assessments (student_id, term_id, subject_id, class_score, exam_score, score, grade, remarks)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (student_id, term_id, subject_id)
-       DO UPDATE SET score = $4, grade = $5, remarks = $6
+       DO UPDATE SET class_score = $4, exam_score = $5, score = $6, grade = $7, remarks = $8
        RETURNING *`,
-      [studentId, termId, subjectId, score, grade, remarks]
+      [studentId, termId, subjectId, classScore, examScore, score, grade, remarks]
     )
     res.json(result.rows[0])
   } catch (error) {
