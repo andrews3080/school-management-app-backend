@@ -16,9 +16,18 @@ const { Pool } = pg
 // ON YOUR LAPTOP: leave DATABASE_URL out and use DB_USER, DB_HOST, DB_NAME,
 //   DB_PASSWORD and DB_PORT in .env, exactly as before.
 // ─────────────────────────────────────────────
+// The "sslmode=..." part of the link is removed: the ssl setting below decides
+// security instead (always encrypted + certificate checked), so a future
+// version of the pg library can't quietly make it weaker.
+const onlineUrl = () => {
+  const url = new URL(process.env.DATABASE_URL)
+  url.searchParams.delete("sslmode")
+  return url.toString()
+}
+
 const pool = process.env.DATABASE_URL
   ? new Pool({
-      connectionString: process.env.DATABASE_URL,
+      connectionString: onlineUrl(),
       // Secure connection, checking the server's certificate (Neon's is trusted).
       // Only if a provider says certificates fail, set DB_SSL_NO_VERIFY=true.
       ssl: { rejectUnauthorized: process.env.DB_SSL_NO_VERIFY !== "true" },
