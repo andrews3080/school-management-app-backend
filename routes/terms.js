@@ -1,7 +1,7 @@
 import express from "express"
 import pool from "../db.js"
 import { requireAdmin as isAdmin, isAdminUser, teaches } from "../helpers/access.js"
-import { CLASS_MAX, EXAM_MAX, gradeFor } from "../helpers/grading.js"
+import { DEFAULT_CLASS_MAX, DEFAULT_EXAM_MAX, gradeFor, GRADE_SQL, getSplit } from "../helpers/grading.js"
 
 const router = express.Router()
 
@@ -436,49 +436,147 @@ router.post("/:termId/assessments", async (req, res) => {
   try {
     const { termId } = req.params
     const { studentId, subjectId, remarks } = req.body
+    if (!studentId || !subjectId) {
+      return res.status(400).json({ error: "Student and subject are required" })
+    }
 
-    // Class score (out of CLASS_MAX) + exam score (out of EXAM_MAX) = total out of 100
-    // (set in helpers/grading.js — 30 + 70 by default)
+    const student = await pool.query("SELECT cls FROM students WHERE id = $1", [studentId])
+    if (student.rows.length === 0) {
+      return res.status(404).json({ error: "Student not found" })
+    }
+    const cls = student.rows[0].cls
+
+    // Teachers: make sure they teach this subject in this student's class
+    if (!isAdminUser(req) && !(await teaches(req.user.id, cls, subjectId))) {
+      return res.status(403).json({ error: "You don't teach this subject in this student's class" })
+    }
+
+    // The split the teacher chose for this subject + class this term (default 30 + 70)
+    const { classMax, examMax } = await getSplit(pool, termId, cls, subjectId)
+
     const classScore = Number(req.body.classScore)
     const examScore  = Number(req.body.examScore)
     const inRange = (v, max) => req.body[v] !== "" && req.body[v] != null &&
       Number.isFinite(Number(req.body[v])) && Number(req.body[v]) >= 0 && Number(req.body[v]) <= max
 
-    if (!studentId || !subjectId) {
-      return res.status(400).json({ error: "Student and subject are required" })
+    if (!inRange("classScore", classMax)) {
+      return res.status(400).json({ error: `Class score must be from 0 to ${classMax}` })
     }
-    if (!inRange("classScore", CLASS_MAX)) {
-      return res.status(400).json({ error: `Class score must be from 0 to ${CLASS_MAX}` })
+    if (!inRange("examScore", examMax)) {
+      return res.status(400).json({ error: `Exam score must be from 0 to ${examMax}` })
     }
-    if (!inRange("examScore", EXAM_MAX)) {
-      return res.status(400).json({ error: `Exam score must be from 0 to ${EXAM_MAX}` })
-    }
-    const score = Math.round((classScore + examScore) * 100) / 100   // total, 2 decimals
-
-    // Teachers: make sure they teach this subject in this student's class
-    if (!isAdminUser(req)) {
-      const student = await pool.query("SELECT cls FROM students WHERE id = $1", [studentId])
-      if (student.rows.length === 0) {
-        return res.status(404).json({ error: "Student not found" })
-      }
-      const allowed = await teaches(req.user.id, student.rows[0].cls, subjectId)
-      if (!allowed) {
-        return res.status(403).json({ error: "You don't teach this subject in this student's class" })
-      }
-    }
-
+    const score = Math.round((classScore + examScore) * 100) / 100   // total out of 100, 2 decimals
     const grade = gradeFor(score)
+
     const result = await pool.query(
-      `INSERT INTO assessments (student_id, term_id, subject_id, class_score, exam_score, score, grade, remarks)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `INSERT INTO assessments (student_id, term_id, subject_id, class_score, exam_score, class_max, exam_max, score, grade, remarks)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        ON CONFLICT (student_id, term_id, subject_id)
-       DO UPDATE SET class_score = $4, exam_score = $5, score = $6, grade = $7, remarks = $8
+       DO UPDATE SET class_score = $4, exam_score = $5, class_max = $6, exam_max = $7,
+                     score = $8, grade = $9, remarks = $10
        RETURNING *`,
-      [studentId, termId, subjectId, classScore, examScore, score, grade, remarks]
+      [studentId, termId, subjectId, classScore, examScore, classMax, examMax, score, grade, remarks]
     )
     res.json(result.rows[0])
   } catch (error) {
     res.status(500).json({ error: error.message })
+  }
+})
+
+// ─────────────────────────────────────────────
+// SCORE SPLITS — class score % / exam score % per subject + class + term.
+// Chosen by the teacher who teaches it (or an admin). No row = default.
+// ─────────────────────────────────────────────
+
+// GET the splits set for a term (teachers: only their own subjects/classes)
+// → { default: { class_max, exam_max }, settings: [{ cls, subject_id, subject_name, class_max, exam_max, ... }] }
+router.get("/:termId/score-settings", async (req, res) => {
+  try {
+    const { termId } = req.params
+    const result = isAdminUser(req)
+      ? await pool.query(
+          `SELECT ss.*, s.name AS subject_name FROM score_settings ss
+           JOIN subjects s ON s.id = ss.subject_id
+           WHERE ss.term_id = $1 ORDER BY ss.cls, s.name`, [termId])
+      : await pool.query(
+          `SELECT ss.*, s.name AS subject_name FROM score_settings ss
+           JOIN subjects s ON s.id = ss.subject_id
+           JOIN teacher_assignments ta ON ta.user_id = $2 AND ta.cls = ss.cls AND ta.subject_id = ss.subject_id
+           WHERE ss.term_id = $1 ORDER BY ss.cls, s.name`, [termId, req.user.id])
+    res.json({
+      default:  { class_max: DEFAULT_CLASS_MAX, exam_max: DEFAULT_EXAM_MAX },
+      settings: result.rows,
+    })
+  } catch (error) {
+    res.status(500).json({ error: error.message })
+  }
+})
+
+// PUT set the split for one subject in one class this term
+// Body: { cls: "Class 3", subjectId: 1, classMax: 40 }   (exam = 100 − class)
+// Scores already entered are RESCALED to the new split, keeping each mark's
+// proportion (24/30 → 32/40), and totals + grades are recalculated.
+router.put("/:termId/score-settings", async (req, res) => {
+  const { termId } = req.params
+  const { cls, subjectId } = req.body
+  const classMax = Number(req.body.classMax)
+
+  if (!cls || !Number.isInteger(Number(subjectId))) {
+    return res.status(400).json({ error: "Class and subject are required" })
+  }
+  if (!Number.isInteger(classMax) || classMax < 0 || classMax > 100) {
+    return res.status(400).json({ error: "Class score % must be a whole number from 0 to 100" })
+  }
+  const examMax = 100 - classMax
+
+  if (!isAdminUser(req) && !(await teaches(req.user.id, cls, subjectId))) {
+    return res.status(403).json({ error: "You don't teach this subject in this class" })
+  }
+
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+
+    await client.query(
+      `INSERT INTO score_settings (term_id, cls, subject_id, class_max, exam_max, updated_by_name)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (term_id, cls, subject_id)
+       DO UPDATE SET class_max = $4, exam_max = $5, updated_by_name = $6, updated_at = NOW()`,
+      [termId, cls, subjectId, classMax, examMax, req.user.name]
+    )
+
+    // Rescale scores already entered with a split, for students in this class.
+    // (A part that was out of 0 can't be scaled, so it becomes 0.)
+    const rescaled = await client.query(
+      `WITH scaled AS (
+         SELECT a.id,
+                ROUND(CASE WHEN a.class_max > 0 THEN a.class_score * $4 / a.class_max ELSE 0 END, 2) AS new_class,
+                ROUND(CASE WHEN a.exam_max  > 0 THEN a.exam_score  * $5 / a.exam_max  ELSE 0 END, 2) AS new_exam
+         FROM assessments a
+         JOIN students s ON s.id = a.student_id
+         WHERE a.term_id = $1 AND a.subject_id = $2 AND s.cls = $3
+           AND a.class_score IS NOT NULL
+           AND (a.class_max IS DISTINCT FROM $4 OR a.exam_max IS DISTINCT FROM $5)
+       )
+       UPDATE assessments a
+       SET class_score = scaled.new_class,
+           exam_score  = scaled.new_exam,
+           class_max   = $4,
+           exam_max    = $5,
+           score       = scaled.new_class + scaled.new_exam,
+           grade       = ${GRADE_SQL("(scaled.new_class + scaled.new_exam)")}
+       FROM scaled
+       WHERE a.id = scaled.id`,
+      [termId, subjectId, cls, classMax, examMax]
+    )
+
+    await client.query("COMMIT")
+    res.json({ message: "Split saved", class_max: classMax, exam_max: examMax, rescaled: rescaled.rowCount })
+  } catch (error) {
+    await client.query("ROLLBACK")
+    res.status(500).json({ error: error.message })
+  } finally {
+    client.release()
   }
 })
 

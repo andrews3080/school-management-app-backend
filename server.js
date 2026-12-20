@@ -22,7 +22,7 @@ app.use(express.json())
 
 // Public routes
 app.get("/", (req, res) => {
-  res.json({ message: "EduTrack API is running!" })
+  res.json({ message: "AsSK-Tec School Management API is running!" })
 })
 app.use("/api/auth", authRouter)
 
