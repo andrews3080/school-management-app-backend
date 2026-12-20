@@ -16,6 +16,20 @@ const { Pool } = pg
 // ON YOUR LAPTOP: leave DATABASE_URL out and use DB_USER, DB_HOST, DB_NAME,
 //   DB_PASSWORD and DB_PORT in .env, exactly as before.
 // ─────────────────────────────────────────────
+// Online hosts (Render sets RENDER=true) have no laptop database, so a missing
+// DATABASE_URL is always a setup mistake: stop with a clear message.
+if (process.env.RENDER && !process.env.DATABASE_URL) {
+  console.error(
+    "DATABASE_URL is not set. On Render: your service → Environment → add DATABASE_URL " +
+    "(the Neon link, starting with postgresql://), then Save and redeploy."
+  )
+  process.exit(1)
+}
+if (process.env.DATABASE_URL && !/^postgres(ql)?:\/\//.test(process.env.DATABASE_URL.trim())) {
+  console.error("DATABASE_URL must start with postgresql:// — check for extra text (like '# DATABASE_URL=') in front of it.")
+  process.exit(1)
+}
+
 // The "sslmode=..." part of the link is removed: the ssl setting below decides
 // security instead (always encrypted + certificate checked), so a future
 // version of the pg library can't quietly make it weaker.

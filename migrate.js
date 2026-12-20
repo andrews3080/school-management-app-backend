@@ -43,7 +43,11 @@ try {
   }
   console.log(ran ? `Done: ${ran} migration(s) run.` : "Nothing new to run.")
 } catch (error) {
-  console.error("Migration failed:", error.message)
+  // Some connection errors have an empty message (e.g. nothing listening on
+  // localhost), so also show the error code / the inner errors.
+  const detail = error.message || error.code ||
+    (error.errors || []).map(e => e.message || e.code).join("; ") || String(error)
+  console.error("Migration failed:", detail)
   process.exitCode = 1
 } finally {
   await pool.end()
