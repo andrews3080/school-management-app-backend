@@ -13,12 +13,45 @@ import attendanceRouter from "./routes/attendance.js"
 
 dotenv.config()
 
-const app  = express()
-const PORT = 3000
+// ─────────────────────────────────────────────
+// Settings (from .env on your laptop, or the host's "Environment" page online)
+//   PORT          – hosts like Render choose the port themselves
+//   JWT_SECRET    – long random text used to sign logins (REQUIRED)
+//   CORS_ORIGINS  – the website address(es) allowed to use this API, comma
+//                   separated, e.g. https://assk-tec.vercel.app
+// ─────────────────────────────────────────────
+if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 16) {
+  console.error("JWT_SECRET is missing or too short (use at least 16 random characters). Stopping.")
+  process.exit(1)
+}
 
-// Vite uses 5173 by default, but moves to 5174+ if that port is busy
-app.use(cors({ origin: ["http://localhost:5173", "http://localhost:5174"] }))
-app.use(express.json())
+const PORT = process.env.PORT || 3000
+
+// Laptop addresses are always allowed (Vite uses 5173, or 5174+ if busy)
+const allowedOrigins = [
+  "http://localhost:5173",
+  "http://localhost:5174",
+  ...(process.env.CORS_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean),
+]
+
+const app = express()
+
+// Online hosts sit behind a proxy: this makes req.ip the visitor's real
+// address, which the login limiter (helpers/loginLimiter.js) relies on.
+app.set("trust proxy", 1)
+
+// Basic security headers on every response
+app.use((req, res, next) => {
+  res.set({
+    "X-Content-Type-Options": "nosniff",       // don't guess file types
+    "X-Frame-Options":        "DENY",          // can't be put inside another site's frame
+    "Referrer-Policy":        "no-referrer",
+  })
+  next()
+})
+
+app.use(cors({ origin: allowedOrigins }))
+app.use(express.json({ limit: "100kb" }))   // no huge request bodies
 
 // Public routes
 app.get("/", (req, res) => {
@@ -36,5 +69,6 @@ app.use("/api/payments", verifyToken, paymentsRouter)   // fee payments + receip
 app.use("/api/attendance", verifyToken, attendanceRouter) // daily register (admins + their teachers)
 
 app.listen(PORT, () => {
-  console.log(`Server running on http://localhost:${PORT}`)
+  console.log(`Server running on port ${PORT}`)
+  console.log(`Allowed websites: ${allowedOrigins.join(", ")}`)
 })
