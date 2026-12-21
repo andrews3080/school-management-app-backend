@@ -31,7 +31,9 @@ const PORT = process.env.PORT || 3000
 const allowedOrigins = [
   "http://localhost:5173",
   "http://localhost:5174",
-  ...(process.env.CORS_ORIGINS || "").split(",").map(s => s.trim()).filter(Boolean),
+  // Browsers send the address WITHOUT a slash at the end, so remove any
+  // trailing "/" typed in the setting (https://x.vercel.app/ → https://x.vercel.app)
+  ...(process.env.CORS_ORIGINS || "").split(",").map(s => s.trim().replace(/\/+$/, "")).filter(Boolean),
 ]
 
 const app = express()
